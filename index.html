@@ -87,6 +87,7 @@ fieldset{border:0;margin:0;padding:0;display:grid;gap:8px}legend{padding:0 0 8px
 .medals{display:grid;gap:9px;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))}.medals>div,.news>div{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;align-items:center;background:var(--in);border-radius:9px;padding:10px 12px}.medals>div{align-items:start}.medals b{font-weight:400;font-size:25px;display:block;line-height:1.05}.medals small{display:block}.medals .off .av{filter:grayscale(1) brightness(.6)}.medals .off b,.medals .off small{color:#a3b3b6}
 .got{display:flex;flex-wrap:wrap;gap:5px 12px;padding-top:7px;align-items:center}.got>span{display:flex;align-items:center;gap:6px;min-width:0;overflow-wrap:anywhere}.got .av{width:27px;height:27px;border-radius:6px}
 .news{display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}.news>div{border:3px solid var(--gold);padding:8px 10px}.news small{display:block}
+.mute a{color:var(--gold)}
 /* personagens */
 .av{display:block;width:36px;height:36px;border-radius:8px;flex:none}.av.mid{width:54px;height:54px}.av.big{width:108px;height:108px;border-radius:16px;box-shadow:0 0 0 4px #fff,0 9px 0 4px #0006}
 .name>.av{display:inline-block;vertical-align:middle;margin:0 9px 2px 0}.avb{display:grid;place-items:center;border-radius:10px;min-height:44px}
@@ -341,22 +342,84 @@ const unpack=d=>({id:String(d.name||'').split('/').pop(),t:num(d.fields?.fim),j:
 const mine=()=>all().filter(g=>g.status==='fim'&&(g.end||g.at)>=turma.desde);
 const waiting=()=>{if(!turma)return 0;const m=mine(),ids=new Set(m.map(g=>g.id));return m.filter(g=>sent[g.id]!==g.rev).length+Object.keys(sent).filter(i=>!ids.has(i)).length};
 const why=e=>e.http===403?'O banco de dados recusou o acesso. As regras do Firebase precisam ser conferidas.':e.http===429?'O ranking passou do limite grátis de hoje. Ele volta amanhã.':'Sem conexão com o ranking agora.';
+/* ---------- partidas pausadas da turma ----------
+   Cada pausada vira um documento em abertas/. Quem continua marca o documento como seu. As gravações só valem se
+   ninguém mexeu antes (updateTime), então dois aparelhos nunca sobrescrevem um ao outro. */
+let dev=ls.get('dev','');if(!/^[a-z0-9]{8,20}$/.test(dev)){dev=(Date.now().toString(36)+Math.random().toString(36).slice(2)).slice(0,16);ls.set('dev',dev)}
+const isN=(v,a,b)=>Number.isInteger(v)&&v>=a&&v<=b;
+/* o que vem da internet é conferido campo a campo antes de entrar no app */
+const tidy=(x,id)=>{try{const g=typeof x==='string'?JSON.parse(x):x,n=g.players.length;
+ if(!/^g[a-z0-9]{6,24}$/.test(id)||!isN(n,2,10)||!g.players.every(p=>typeof p==='string'&&p.trim())||!isN(g.max,1,26)||!Object.hasOwn(RULES,g.rule)||!Object.hasOwn(MISS,g.miss)||!isN(g.rounds.length,1,60))return null;
+ const rounds=g.rounds.map(r=>{if(!isN(r.c,1,26)||!isN(r.f,0,n-1)||!['bid','play','done'].includes(r.p)||r.b.length!==n||r.w.length!==n||!r.b.every(v=>v===null||isN(v,0,26))||!r.w.every(v=>isN(v,0,26)))throw 0;return{c:r.c,f:r.f,b:[...r.b],w:[...r.w],p:r.p}});
+ const t=v=>Number.isFinite(v)&&v>0&&v<8e15?v:Date.now();
+ const o={id,status:'pausada',at:t(g.at),criada:t(g.criada??g.at),pausedAt:t(g.pausedAt??g.at),players:g.players.map(p=>p.slice(0,18)),max:g.max,auto:!!g.auto,twice:!!g.twice,rule:g.rule,miss:g.miss,rounds,rev:isN(g.rev,1,1e9)?g.rev:1,av:g.players.map((p,i)=>typeof g.av?.[i]==='string'&&AV[g.av[i]]?g.av[i]:AVS[0])};
+ if(rounds.length>seq(o).length)return null;if(typeof g.nome==='string'&&g.nome.trim())o.nome=g.nome.trim().slice(0,30);return o}catch{return null}};
+let op=ls.get('abertas',[]),osent=ls.get('abenv',{});
+op=(Array.isArray(op)?op:[]).map(e=>({...e,g:tidy(e?.g,e?.id)})).filter(e=>e.g);
+const keepOp=()=>{ls.set('abertas',op);ls.set('abenv',osent)};
+const mark=g=>g.status==='pausada'?'p'+g.rev:'j'+g.rounds.length;
+const shared=()=>all().filter(g=>g.status==='pausada'||(g.status==='andamento'&&osent[g.id]));
+const opWait=()=>{if(!turma)return 0;const l=shared(),ids=new Set(l.map(g=>g.id));return l.filter(g=>osent[g.id]?.k!==mark(g)).length+Object.keys(osent).filter(i=>!ids.has(i)).length};
+const unOp=d=>{const id=String(d.name||'').split('/').pop(),f=d.fields||{},g=tidy(f.dados?.stringValue,id);return g&&{id,g,st:f.st?.stringValue==='jogando'?'jogando':'pausada',por:String(f.por?.stringValue||'').slice(0,18),dev:String(f.dev?.stringValue||''),em:num(f.em)||g.at,ut:d.updateTime}};
+const putOp=(T,g,st,ut)=>api(T.c+'/abertas/'+g.id+'?currentDocument.'+(ut?'updateTime='+encodeURIComponent(ut):'exists=false'),{method:'PATCH',body:{fields:{dados:{stringValue:JSON.stringify(g)},st:{stringValue:st},por:{stringValue:(eu?.n||'').slice(0,18)},dev:{stringValue:dev},em:int(Date.now())}}});
+const clash=e=>[400,404,409,412].includes(e.http);
+const newId=()=>'g'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+async function pushOpen(T,g){
+ for(let k=0;k<3;k++){const m=mark(g);
+  try{const d=await putOp(T,g,g.status==='pausada'?'pausada':'jogando',osent[g.id]?.ut);if(turma===T){osent[g.id]={k:m,ut:d.updateTime};keepOp()}return}
+  catch(e){if(!clash(e)||turma!==T)throw e;
+   let d=null;try{d=unOp(await api(T.c+'/abertas/'+g.id))}catch(x){if(x.http!==404)throw x}
+   if(!d)delete osent[g.id];else if(d.dev===dev)osent[g.id]={k:'',ut:d.ut};
+   else{const was=osent[g.id];delete osent[g.id];
+    if(g.status!=='pausada'||(was&&was.k===mark(g))){keepOp();return}
+    /* as duas cópias andaram: a daqui vira outra partida, para não perder nada */
+    delete games[g.id];dirty.delete(g.id);g.id=newId();games[g.id]=g;dirty.add(g.id);keep()}
+   keepOp()}}}
+async function syncOpen(T){
+ for(const g of shared())if(osent[g.id]?.k!==mark(g)){await pushOpen(T,g);if(turma!==T)return}
+ const ids=new Set(shared().map(g=>g.id));
+ for(const id of Object.keys(osent))if(!ids.has(id)){await api(T.c+'/abertas/'+id,{method:'DELETE'});if(turma!==T)return;delete osent[id];keepOp()}
+ const l=[],before={...osent};let pg='';do{const d=await api(T.c+'/abertas?pageSize=100'+(pg?'&pageToken='+encodeURIComponent(pg):''));if(turma!==T)return;l.push(...(d.documents||[]).map(unOp).filter(Boolean));pg=d.nextPageToken}while(pg);
+ op=l;net.oat=Date.now();
+ for(const g of all()){const id=g.id,o=before[id];if(!o||osent[id]?.k!==o.k||o.k!==mark(g))continue;const e=l.find(x=>x.id===id);
+  if(e&&e.dev===dev)continue;
+  if(g.status==='pausada'){delete games[id];dirty.delete(id)}/* continuada, terminada ou apagada em outro aparelho */
+  delete osent[id]}
+ keep();keepOp()}
+const badge=()=>{const n=paused().length;$('np').hidden=!n;$('np').textContent=n};
+/* lista da aba Pausadas: as daqui e as dos outros aparelhos, sem repetir */
+const openList=()=>{const m=new Map;if(turma)for(const e of op)if(e.dev!==dev)m.set(e.id,{g:e.g,e});
+ for(const g of all())if(g.status==='pausada'&&!m.has(g.id))m.set(g.id,{g});else if(g.status==='andamento')m.delete(g.id);
+ return[...m.values()].sort((a,b)=>(b.g.pausedAt||b.g.at)-(a.g.pausedAt||a.g.at))};
+async function take(id){
+ const e=openList().find(x=>x.g.id===id);if(!e)return;let g=e.g;net.omsg='';
+ if(turma&&!inClaude&&(e.e||osent[id])){const T=turma;
+  if(e.e?.st==='jogando'&&!await ask('Continuar aqui?',`${e.e.por||'Outro aparelho'} está com esta partida agora. Se continuar aqui, ela segue da última rodada enviada.`,'Continuar aqui'))return;
+  net.obusy=true;render();
+  try{const d=await putOp(T,{...g,status:'andamento'},'jogando',e.e?e.e.ut:osent[id].ut);if(turma!==T)return;osent[id]={k:'j'+g.rounds.length,ut:d.updateTime};op=op.filter(x=>x.id!==id);keepOp()}
+  catch(x){if(clash(x)){net.omsg='Esta partida acabou de mudar em outro aparelho. A lista foi atualizada.';net.obusy=false;sync(true);return}
+   if(e.e){net.omsg=x.http?why(x):'Para continuar uma partida de outro aparelho, é preciso ter internet.';return}}
+  finally{net.obusy=false}}
+ const o=current();if(o&&o.id!==id)hold(o);g=games[id]&&!e.e?games[id]:g;g.status='andamento';delete g.pausedAt;games[id]=g;endId=null;save(g);return goto('partida')}
 async function sync(force){
  if(!turma||inClaude)return;if(net.busy){net.again=true;return}
- const T=turma,same=()=>turma===T;net.busy=true;clearTimeout(net.timer);if(tab==='ranking')render();
+ const T=turma,same=()=>turma===T;net.busy=true;clearTimeout(net.timer);const seeing=()=>{if(!login&&(tab==='ranking'||tab==='pausadas'))render();else badge()};seeing();
  try{
   let ch=false;const m=mine(),ids=new Set(m.map(g=>g.id));
   for(const g of m)if(sent[g.id]!==g.rev){const v=g.rev;await api(T.c+'/partidas/'+g.id,{method:'PATCH',body:pack(g)});if(!same())return;sent[g.id]=v;ls.set('enviadas',sent);ch=true}
   for(const id of Object.keys(sent))if(!ids.has(id)){await api(T.c+'/partidas/'+id,{method:'DELETE'});if(!same())return;delete sent[id];ls.set('enviadas',sent);ch=true}
-  if(force||ch||!rk||Date.now()-net.at>30000){
+  if(force||ch||!rk||Date.now()-net.at>(tab==='ranking'?30000:600000)){
    const l=[];let pg='';do{const d=await api(T.c+'/partidas?pageSize=300'+(pg?'&pageToken='+encodeURIComponent(pg):''));if(!same())return;l.push(...(d.documents||[]).map(unpack));pg=d.nextPageToken}while(pg);
    rk={at:Date.now(),l:l.filter(x=>x.j.length)};net.at=Date.now();ls.set('rk',rk)}
   net.st='ok';net.msg=''
  }catch(e){if(same()){net.st='erro';net.msg=why(e);if(waiting())net.timer=setTimeout(sync,60000)}}
- finally{net.busy=false;if(net.again){net.again=false;setTimeout(sync,0)}if(tab==='ranking')render()}}
-const nudge=()=>{if(turma&&waiting()){clearTimeout(net.timer);net.timer=setTimeout(sync,1200)}};
+ try{if(same()){await syncOpen(T);if(same()&&net.oerr){net.oerr='';}}}
+ catch(e){if(same()){net.oerr=e.http===403?'Para ver as pausadas da turma, falta publicar as regras novas no Firebase.':why(e).replace('o ranking','a turma');if(opWait()&&e.http!==403)net.timer=setTimeout(sync,60000)}}
+ finally{net.busy=false;if(net.again){net.again=false;setTimeout(sync,0)}seeing()}}
+const nudge=()=>{if(turma&&(waiting()||opWait())){clearTimeout(net.timer);net.timer=setTimeout(sync,1200)}};
 addEventListener('online',()=>sync());document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync()});
-function setTurma(c,desde){turma=c?{c,desde}:null;sent={};rk=null;net.st=net.msg='';net.at=0;ls.set('turma',turma);ls.set('enviadas',sent);ls.set('rk',rk)}
+setInterval(()=>{if(tab==='pausadas'&&!document.hidden&&!login)sync()},45000);
+function setTurma(c,desde){turma=c?{c,desde}:null;sent={};rk=null;op=[];osent={};keepOp();net.omsg=net.oerr='';net.st=net.msg='';net.at=0;ls.set('turma',turma);ls.set('enviadas',sent);ls.set('rk',rk)}
 
 /* ---------- estado da tela ---------- */
 let tab='partida',endId=null,msg='',draft=ls.get('draft',null),chk={s:'ouros',l:[]};
@@ -463,12 +526,13 @@ function vGame(){
 const clean=t=>String(t).trim().replace(/\s+/g,' ').slice(0,30);
 const when=t=>new Date(t).toLocaleString('pt-BR',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});
 const born=g=>`Criada em ${esc(when(g.criada||g.at))}`;
-const paused=()=>all().filter(g=>g.status==='pausada').sort((a,b)=>(b.pausedAt||b.at)-(a.pausedAt||a.at));
-const saved=(g,now)=>{const n=g.rounds.length,q=seq(g).length,c=roundColors(q)[n-1],id=esc(g.id),done=g.rounds.some(r=>r.p==='done'),t=Math.max(...g.players.map((_,i)=>total(g,i)));
- return `<div class="sv" style="--c:${css(c[0])}"><div class="hd"><span class="disc" aria-hidden="true"><b>${g.rounds[n-1].c}</b></span><p><span class="avr">${g.players.map(p=>icon(faceOf(p))).join('')}</span>${g.nome?`<span class="name gn">${esc(g.nome)}</span><span>${g.players.map(esc).join(', ')}</span>`:`<span class="name">${g.players.map(esc).join(', ')}</span>`}<span class="mute">${born(g)}</span><span class="mute">Rodada ${n} de ${q}${done?` · na frente: ${esc(winners(g).join(' e '))} (${t})`:''}</span>${now?'':`<span class="mute">Pausada em ${esc(when(g.pausedAt||g.at))}</span>`}</p></div>
- <div class="acts">${now?`<button class="btn blue main" id="go-${id}" data-a="open">Voltar à partida</button><button class="btn" id="pa-${id}" data-a="pause">Pausar</button><button class="btn" id="re-${id}" data-a="reset">Reiniciar partida</button>`:`<button class="btn blue main" id="go-${id}" data-a="resume" data-id="${id}">Continuar</button>`}<button class="btn" id="fi-${id}" data-a="stop" data-id="${id}">Finalizar</button><button class="btn quiet" id="no-${id}" data-a="rename" data-id="${id}">${g.nome?'Renomear':'Dar nome'}</button><button class="btn quiet" id="de-${id}" data-a="del" data-id="${id}">Apagar</button></div></div>`};
-function vPaused(){const c=current(),l=paused();
- return `<div class="${c?'two':''}">${c?`<section class="panel"><h2>Partida de agora</h2>${saved(c,1)}</section>`:''}<section class="panel"><h2>Para terminar depois</h2>${l.length?`<div>${l.map(g=>saved(g)).join('')}</div>${c?'<p class="mute">Se continuar uma destas, a partida de agora fica pausada no lugar dela.</p>':''}`:`<p class="mute">Nenhuma partida pausada. Durante o jogo, toque em Pausar, no alto da tela, e ela fica guardada aqui.</p>${c?'':'<a class="btn blue go" href="#partida">Ir para a partida</a>'}`}</section></div>`}
+const paused=()=>openList().filter(x=>x.e?.st!=='jogando');
+const saved=(g,now,e)=>{const n=g.rounds.length,q=seq(g).length,c=roundColors(q)[n-1],id=esc(g.id),done=g.rounds.some(r=>r.p==='done'),t=Math.max(...g.players.map((_,i)=>total(g,i)));
+ return `<div class="sv" style="--c:${css(c[0])}"><div class="hd"><span class="disc" aria-hidden="true"><b>${g.rounds[n-1].c}</b></span><p><span class="avr">${g.players.map(p=>icon(faceOf(p))).join('')}</span>${g.nome?`<span class="name gn">${esc(g.nome)}</span><span>${g.players.map(esc).join(', ')}</span>`:`<span class="name">${g.players.map(esc).join(', ')}</span>`}<span class="mute">${born(g)}</span><span class="mute">Rodada ${n} de ${q}${done?` · na frente: ${esc(winners(g).join(' e '))} (${t})`:''}</span>${now?'':`<span class="mute">${e?.st==='jogando'?`<em>${esc(e.por||'Outro aparelho')}</em> está jogando agora`:`Pausada em ${esc(when(g.pausedAt||g.at))}${e?.por?` por <em>${esc(e.por)}</em>`:''}`}</span>`}</p></div>
+ <div class="acts">${now?`<button class="btn blue main" id="go-${id}" data-a="open">Voltar à partida</button><button class="btn" id="pa-${id}" data-a="pause">Pausar</button><button class="btn" id="re-${id}" data-a="reset">Reiniciar partida</button>`:`<button class="btn blue main" id="go-${id}" data-a="resume" data-id="${id}" ${net.obusy?'disabled':''}>${e?.st==='jogando'?'Continuar aqui':'Continuar'}</button>`}${e?(e.st==='jogando'?'':`<button class="btn quiet" id="de-${id}" data-a="delfar" data-id="${id}">Apagar</button>`)+'</div></div>':`<button class="btn" id="fi-${id}" data-a="stop" data-id="${id}">Finalizar</button><button class="btn quiet" id="no-${id}" data-a="rename" data-id="${id}">${g.nome?'Renomear':'Dar nome'}</button><button class="btn quiet" id="de-${id}" data-a="del" data-id="${id}">Apagar</button></div></div>`}`};
+function vPaused(){const c=current(),full=openList(),l=full.filter(x=>x.e?.st!=='jogando'),live=full.filter(x=>x.e?.st==='jogando');
+ const note=inClaude?'':!turma?'<p class="mute">Para a turma toda ver as pausadas no iPhone e no Android, entre em uma turma na aba <a href="#ranking">Ranking</a>.</p>':`${net.omsg||net.oerr?`<p role="alert" class="alert">${esc(net.omsg||net.oerr)}</p>`:''}<p class="mute">A turma ${show(turma.c)} vê estas partidas e qualquer pessoa pode continuar.${net.busy?' Atualizando...':opWait()&&!net.oerr?' Enviando...':''}</p>`;
+ return `<div class="${c?'two':''}">${c?`<section class="panel"><h2>Partida de agora</h2>${saved(c,1)}</section>`:''}<section class="panel"><h2>Para terminar depois</h2>${note}${l.length?`<div>${l.map(x=>saved(x.g,0,x.e)).join('')}</div>${c?'<p class="mute">Se continuar uma destas, a partida de agora fica pausada no lugar dela.</p>':''}`:`<p class="mute">Nenhuma partida pausada. Durante o jogo, toque em Pausar, no alto da tela, e ela fica guardada aqui.</p>${c?'':'<a class="btn blue go" href="#partida">Ir para a partida</a>'}`}${turma&&!inClaude?`<button class="btn" id="orefr" data-a="refresh" ${net.busy?'disabled':''}>Atualizar</button>`:''}</section>${live.length?`<section class="panel"><h2>Em outro aparelho</h2><div>${live.map(x=>saved(x.g,0,x.e)).join('')}</div></section>`:''}</div>`}
 
 function vHist(){
  const fin=all().filter(g=>g.status==='fim'),P=new Map;
@@ -496,7 +560,7 @@ function vRank(){
  if(inClaude)return `<section class="panel"><h2>Ranking online</h2><p>O ranking que junta todos os aparelhos funciona no site e no app do Android.</p><p class="mute">Aqui dentro do Claude, as partidas aparecem só no Histórico.</p><a class="btn blue go" href="${SITE}" target="_blank" rel="noopener">Abrir o site</a></section>`;
  const err=net.msg?`<p role="alert" class="alert">${esc(net.msg)}</p>`:'';
  if(!turma){const n=all().filter(g=>g.status==='fim').length;
-  return `<div class="two"><section class="panel"><h2>Ranking da turma</h2><p>Junta os pontos de todos os aparelhos da turma, no iPhone e no Android.</p><p class="mute">Os apelidos, os personagens e os pontos ficam na internet, e só vê quem tiver o código. Use sempre o mesmo apelido, porque é ele que soma os seus pontos.</p>
+  return `<div class="two"><section class="panel"><h2>Ranking da turma</h2><p>Junta os pontos de todos os aparelhos da turma, no iPhone e no Android.</p><p class="mute">Os apelidos, os personagens, os pontos e as partidas pausadas ficam na internet, e só vê quem tiver o código. Use sempre o mesmo apelido, porque é ele que soma os seus pontos.</p>
  ${n?`<label class="opt"><input type="checkbox" id="oldg" data-c="oldg" ${net.old===false?'':'checked'}><span>Incluir ${n===1?'a partida que já terminou':`as ${n} partidas que já terminaram`} neste aparelho</span></label>`:''}</section>
  <section class="panel">${err}<h2>Já tenho um código</h2><form id="turmaf" class="add"><label class="sr" for="cod">Código da turma</label><input type="text" id="cod" maxlength="12" placeholder="ABCD-1234" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(net.cod||'')}"><button class="btn blue" id="joinb" ${net.busy?'disabled':''}>Entrar</button></form>
  <h2>Primeira vez</h2><p class="mute">Uma pessoa cria a turma e manda o código para as outras.</p><button class="btn orange go" id="newt" data-a="newt" ${net.busy?'disabled':''}>${net.busy?'Conectando...':'Criar turma'}</button></section></div>`}
@@ -564,7 +628,7 @@ const paint=(()=>{
 let last='';
 function render(top){
  seen=null;document.body.classList.toggle('in',login);$('heu').hidden=!eu;if(eu){$('heu').innerHTML=icon(faceOf(eu.n))+`<span>${esc(eu.n)}</span>`;$('heu').setAttribute('aria-label',`${eu.n}: trocar jogador ou personagem`)}
- const live=!login&&tab==='partida'&&!(endId&&games[endId])&&!!current(),np=paused().length;$('hpause').hidden=$('hstop').hidden=!live;$('np').hidden=!np;$('np').textContent=np;
+ const live=!login&&tab==='partida'&&!(endId&&games[endId])&&!!current();$('hpause').hidden=$('hstop').hidden=!live;badge();
  const h=(login?vLogin:tab==='ranking'?vRank:tab==='historico'?vHist:tab==='regras'?vRules:tab==='pausadas'?vPaused:vGame)();paint(login?'menu':tab==='partida'?mood:tab);
  if(h!==last||top){const a=document.activeElement,id=a?.id,sel=['nome','nick','pnome'].includes(id)?[a.selectionStart,a.selectionEnd]:0,open=[...document.querySelectorAll('#view details[open]')].map(d=>d.id);
   last=h;$('view').innerHTML=h;if(!top)open.forEach(i=>$(i)&&($(i).open=true));
@@ -578,7 +642,7 @@ async function join(c,make){if(net.busy)return;net.msg='';net.cod=c?show(c):'';
   setTurma(c,desde);net.cod=''}
  catch(e){net.msg=e.http===404?'Não achei essa turma. Confira o código.':why(e)}
  net.busy=false;if(turma)sync(true);return 1}
-function route(){const h=location.hash.slice(1);const cv=/^turma-(.+)$/.exec(h);if(cv){if(!turma)net.cod=show(norm(cv[1]));history.replaceState(null,'','#ranking');return route()}if(h==='ranking')setTimeout(sync,0);net.copied=false;tab=['ranking','historico','regras','pausadas'].includes(h)?h:'partida';render(true)}
+function route(){const h=location.hash.slice(1);const cv=/^turma-(.+)$/.exec(h);if(cv){if(!turma)net.cod=show(norm(cv[1]));history.replaceState(null,'','#ranking');return route()}if(h==='ranking'||h==='pausadas')setTimeout(sync,0);net.omsg='';net.copied=false;tab=['ranking','historico','regras','pausadas'].includes(h)?h:'partida';render(true)}
 function ask(t,p,ok){$('dt').textContent=t;$('dp').textContent=p;$('dok').textContent=ok;const d=$('dlg');d.returnValue='no';d.showModal();return new Promise(r=>d.addEventListener('close',()=>r(d.returnValue==='ok'),{once:true}))}
 function addPlayer(n){n=n.trim().replace(/\s+/g,' ');const d=draft;if(!n)return;
  if(d.players.some(p=>key(p)===key(n)))msg=`${n} já está na mesa.`;else if(d.players.length>=10)msg='O limite é de 10 jogadores.';else{const used=d.players.map(faceOf);if(!AV[faces[key(n)]]&&used.includes(faceOf(n))){const f=freeFace(n,used);if(f)setFace(n,f)}d.players.push(n);d.txt='';msg=''}
@@ -594,7 +658,7 @@ const A={
  async invite(){const t=`Entre na nossa turma do Proba! Código: ${show(turma.c)}`,url=SITE+'#turma-'+turma.c;
   if(navigator.share){try{await navigator.share({title:'Proba',text:t,url});return}catch(e){if(e.name==='AbortError')return}}
   try{await navigator.clipboard.writeText(t+' '+url);net.copied=true}catch{await ask('Mande este código',`${show(turma.c)}. A pessoa abre ${SITE}, entra na aba Ranking e digita o código.`,'Entendi')}},
- async leave(){if(await ask('Sair da turma?','Este aparelho para de enviar partidas e de mostrar o ranking. O que já foi enviado continua lá, e você pode voltar com o código '+show(turma.c)+'.','Sair')){setTurma(null);return 1}},
+ async leave(){if(await ask('Sair da turma?','Este aparelho para de enviar partidas e de mostrar o ranking e as pausadas da turma. O que já foi enviado continua lá, e você pode voltar com o código '+show(turma.c)+'.','Sair')){setTurma(null);return 1}},
  eu(){me={n:eu.n,a:faceOf(eu.n),own:true,err:''};login=true;return 1},
  char(i,b){me.a=b.dataset.k;me.own=true;preview()},
  old(i,b){me.n=b.dataset.n;me.a=faceOf(me.n);return enter()},
@@ -619,9 +683,11 @@ const A={
   if(!await ask('Finalizar a partida?',(r.p==='done'?'':'A rodada que está no meio não conta. ')+'O placar de agora vira o resultado final e vai para o histórico.','Finalizar'))return;
   if(r.p!=='done')g.rounds.pop();fim(g);return goto('partida')},
  pause(){const g=current();if(!g)return;hold(g);$('live').textContent='Partida pausada';return goto('pausadas')},
- resume(i,b){const g=games[b.dataset.id],o=current();if(!g)return;if(o&&o!==g)hold(o);g.status='andamento';delete g.pausedAt;endId=null;save(g);return goto('partida')},
+ resume(i,b){return take(b.dataset.id)},
+ async delfar(i,b){const id=b.dataset.id,T=turma,e=op.find(x=>x.id===id);if(!e||!await ask('Apagar para a turma toda?','Esta partida pausada some de todos os aparelhos. Não dá para desfazer.','Apagar'))return;
+  try{await api(T.c+'/abertas/'+id+'?currentDocument.updateTime='+encodeURIComponent(e.ut),{method:'DELETE'});op=op.filter(x=>x.id!==id);keepOp()}catch(x){net.omsg=clash(x)?'Esta partida acabou de mudar em outro aparelho. A lista foi atualizada.':why(x);if(clash(x))sync(true)}},
  open(){endId=null;return goto('partida')},
- async del(i,b){if(await ask('Apagar esta partida?','Ela sai do histórico e do ranking. Não dá para desfazer.','Apagar'))drop(b.dataset.id)},
+ async del(i,b){const g=games[b.dataset.id];if(await ask('Apagar esta partida?',g?.status==='fim'?'Ela sai do histórico e do ranking. Não dá para desfazer.':osent[b.dataset.id]?'Ela some para a turma toda. Não dá para desfazer.':'Ela não pode ser recuperada depois.','Apagar'))drop(b.dataset.id)},
  reopen(){const g=games[endId];const o=current();if(o&&o!==g)hold(o);g.status='andamento';g.rounds.at(-1).p='play';endId=null;save(g);return 1},
  suit(i,b){chk.s=b.dataset.n},card(i,b){chk.l.push({s:chk.s,r:b.dataset.n})},cundo(){chk.l.pop()},cclear(){chk.l=[]}};
 function fim(g){g.status='fim';g.end=Date.now();endId=g.id;save(g)}
@@ -661,7 +727,11 @@ hot?.ready?hot.ready(start):start(hot?.data??{});
  let lock=null;const wake=async()=>{if(lock||document.hidden)return;try{lock=await navigator.wakeLock?.request('screen')??null;lock?.addEventListener('release',()=>lock=null)}catch{}};
  addEventListener('pointerup',wake);document.addEventListener('visibilitychange',wake);
  navigator.storage?.persist?.().catch(()=>{});
- navigator.serviceWorker?.register('sw.js').catch(()=>{});
+ /* versão nova: recarrega sozinho logo ao abrir ou quando o app sai da frente, nunca no meio do uso */
+ const sw=navigator.serviceWorker,had=!!sw?.controller,t0=Date.now();let fresh=false;
+ const swap=()=>{if(fresh&&(document.hidden||Date.now()-t0<12000)){fresh=false;location.reload()}};
+ sw?.addEventListener('controllerchange',()=>{if(had){fresh=true;swap()}});
+ sw?.register('sw.js',{updateViaCache:'none'}).then(r=>document.addEventListener('visibilitychange',()=>{swap();if(!document.hidden)r.update().catch(()=>{})})).catch(()=>{});
 }
 </script>
 </body>
